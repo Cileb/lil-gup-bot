@@ -1,0 +1,26 @@
+const { SlashCommandBuilder, PermissionFlagsBits, MessageFlags } = require("discord.js");
+const db = require("../db");
+const { postWeeklyRaids } = require("../raid");
+
+module.exports = {
+    data: new SlashCommandBuilder()
+        .setName("raid-post")
+        .setDescription("Post this week's raid sign-ups now")
+        .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+
+    async execute(interaction) {
+        const settings = db.prepare("SELECT * FROM raid_settings WHERE guild_id = ?").get(interaction.guild.id);
+        if (!settings) {
+            await interaction.reply({ content: "Run `/raid-setup` first.", flags: MessageFlags.Ephemeral });
+            return;
+        }
+
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const posted = await postWeeklyRaids(interaction.client, settings);
+        await interaction.editReply(
+            posted > 0
+                ? `Posted ${posted} raid sign-up message${posted === 1 ? "" : "s"}.`
+                : "This week's raid sign-ups are already posted.",
+        );
+    },
+};

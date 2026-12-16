@@ -33,6 +33,7 @@ const {
 
 const { buildScheduleEmbed, buildScheduleComponents, weeksRemaining } = require("./commands/schedule-list");
 const { startCountdownTicker } = require("./countdown");
+const { handleRaidInteraction, startRaidScheduler } = require("./raid");
 const TOKEN = process.env.DISCORD_TOKEN;
 
 
@@ -185,11 +186,28 @@ for (const file of commandFiles) {
 client.once(Events.ClientReady, (readyClient) => {
     console.log(`Logged in as ${readyClient.user.tag} (ID: ${readyClient.user.id})`)
     startCountdownTicker(readyClient);
+    startRaidScheduler(readyClient);
+
+    //re-register saved recurring announcements (jobs only live in memory, so a restart would otherwise stop them)
+    const savedAnnouncements = db.prepare("SELECT * FROM scheduled_announcements").all();
+    for (const row of savedAnnouncements){
+        if (new Date() > new Date(row.end_date)){
+            db.prepare("DELETE FROM scheduled_announcements WHERE id = ?").run(row.id);
+            continue;
+        }
+        scheduleAnnouncementJob(row);
+    }
+    console.log(`Re-registered ${scheduledJobs.size} scheduled announcement(s).`);
 });
 
 //executing a command, anytime an interaction is triggered (slash command, button click, dropdown selection, etc.)
 //async - needs to await response from discord
 client.on(Events.InteractionCreate, async (interaction) => {
+
+    //raid sign-up buttons and dropdowns are handled in raid.js
+    if (interaction.isButton() || interaction.isStringSelectMenu()){
+        if (await handleRaidInteraction(interaction)) return;
+    }
 
     //checking if slashCommand or not
     if (interaction.isChatInputCommand()){

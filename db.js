@@ -42,4 +42,39 @@ db.exec(`
     )
 `);
 
+db.exec(`
+    CREATE TABLE IF NOT EXISTS raid_settings(
+        guild_id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL,
+        role_id TEXT,
+        post_day INTEGER NOT NULL DEFAULT 1
+    )
+`);
+
+db.exec(`
+    CREATE TABLE IF NOT EXISTS raid_events(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        guild_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        message_id TEXT NOT NULL DEFAULT '',
+        raid_name TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        starts_at INTEGER NOT NULL,
+        UNIQUE(guild_id, starts_at)
+    )
+`);
+
+db.exec(`
+    CREATE TABLE IF NOT EXISTS raid_signups(
+        event_id INTEGER NOT NULL,
+        user_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        class TEXT,
+        spec TEXT,
+        role TEXT,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (event_id, user_id)
+    )
+`);
+
 module.exports = db;
