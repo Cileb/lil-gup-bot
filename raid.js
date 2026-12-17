@@ -1,5 +1,6 @@
 const cron = require("node-cron");
 const db = require("./db");
+const { emojiName } = require("./specIcons");
 const {
     ActionRowBuilder,
     ButtonBuilder,
@@ -123,9 +124,22 @@ function lookupSpec(className, specName) {
     return cls.find((s) => s.spec === specName) || null;
 }
 
-function entryText(signup) {
-    if (!signup.class) return `<@${signup.user_id}>`;
-    return `<@${signup.user_id}> — ${signup.spec} ${signup.class}`;
+// spec emoji name -> "<:name:id>", filled from the bot's application emoji at startup
+const specEmoji = new Map();
+
+async function loadSpecEmoji(client) {
+    const emojis = await client.application.emojis.fetch();
+    specEmoji.clear();
+    emojis.forEach((e) => {
+        if (e.name && e.name.startsWith("spec_")) specEmoji.set(e.name, e.toString());
+    });
+    console.log(`Loaded ${specEmoji.size} spec emoji.`);
+}
+
+function slotLine(signup, slot) {
+    if (!signup.class) return `\`${slot}\` <@${signup.user_id}>`;
+    const emoji = specEmoji.get(emojiName(signup.class, signup.spec)) || (ROLES[signup.role] ? ROLES[signup.role].emoji : "");
+    return `\`${slot}\` ${emoji} <@${signup.user_id}> · ${signup.spec}`;
 }
 
 function fieldValue(lines) {
@@ -136,35 +150,50 @@ function fieldValue(lines) {
 }
 
 function buildRaidEmbed(event, signups) {
-    const available = signups.filter((s) => s.status === "available");
-    const maybe = signups.filter((s) => s.status === "maybe");
-    const unavailable = signups.filter((s) => s.status === "unavailable");
+    // slot numbers follow the order people first signed up
+    const numbered = signups.map((s, i) => ({ ...s, slot: i + 1 }));
+    const available = numbered.filter((s) => s.status === "available");
+    const maybe = numbered.filter((s) => s.status === "maybe");
+    const unavailable = numbered.filter((s) => s.status === "unavailable");
 
-    let description = `<t:${event.starts_at}:F> (<t:${event.starts_at}:R>)\n**Available: ${available.length}/${event.size}**`;
-    if (available.length > event.size) {
-        description += `\n⚠️ ${available.length - event.size} over the raid size`;
-    }
+    const roleCounts = Object.entries(ROLES)
+        .map(([role, info]) => `${info.emoji} **${available.filter((s) => s.role === role).length}** ${info.label}`)
+        .join("  ·  ");
 
     const embed = new EmbedBuilder()
         .setColor(0xc9a227)
         .setTitle(`⚔️ ${event.raid_name}`)
-        .setDescription(description);
+        .setDescription("Use the buttons below to sign up. Your last class and spec are remembered, and you can change them each time.");
 
-    const fields = [];
-    for (const [role, info] of Object.entries(ROLES)) {
-        const people = available.filter((s) => s.role === role);
+    const fields = [
+        { name: "📅 Date", value: `<t:${event.starts_at}:D>`, inline: true },
+        { name: "🕗 Time", value: `<t:${event.starts_at}:t>`, inline: true },
+        { name: "⏳ Starts", value: `<t:${event.starts_at}:R>`, inline: true },
+        {
+            name: `Signed up: ${available.length}/${event.size}${available.length > event.size ? ` (${available.length - event.size} over)` : ""}`,
+            value: roleCounts,
+            inline: false,
+        },
+    ];
+
+    // one column per class, three across, like Raid-Helper
+    for (const className of Object.keys(CLASSES)) {
+        const people = available.filter((s) => s.class === className);
+        if (people.length === 0) continue;
         fields.push({
-            name: `${info.emoji} ${info.label} (${people.length})`,
-            value: fieldValue(people.map(entryText)),
+            name: `${className} (${people.length})`,
+            value: fieldValue(people.map((s) => slotLine(s, s.slot))),
             inline: true,
         });
     }
-    fields.push({ name: `❔ Maybe (${maybe.length})`, value: fieldValue(maybe.map(entryText)), inline: false });
-    fields.push({
-        name: `❌ Unavailable (${unavailable.length})`,
-        value: fieldValue(unavailable.map(entryText)),
-        inline: false,
-    });
+
+    if (maybe.length > 0) {
+        fields.push({ name: `❔ Maybe (${maybe.length})`, value: fieldValue(maybe.map((s) => slotLine(s, s.slot))), inline: false });
+    }
+    if (unavailable.length > 0) {
+        fields.push({ name: `❌ Unavailable (${unavailable.length})`, value: fieldValue(unavailable.map((s) => slotLine(s, s.slot))), inline: false });
+    }
+
     embed.addFields(fields);
     return embed;
 }
@@ -184,7 +213,7 @@ function getEvent(eventId) {
 }
 
 function getSignups(eventId) {
-    return db.prepare("SELECT * FROM raid_signups WHERE event_id = ? ORDER BY updated_at, user_id").all(eventId);
+    return db.prepare("SELECT * FROM raid_signups WHERE event_id = ? ORDER BY rowid").all(eventId);
 }
 
 function saveSignup(eventId, userId, status, className, specName, role) {
@@ -198,6 +227,20 @@ function saveSignup(eventId, userId, status, className, specName, role) {
             role = excluded.role,
             updated_at = datetime('now')
     `).run(eventId, userId, status, className, specName, role);
+}
+
+function getProfile(guildId, userId) {
+    const row = db.prepare("SELECT class, spec FROM raid_profiles WHERE guild_id = ? AND user_id = ?").get(guildId, userId);
+    if (!row) return null;
+    const info = lookupSpec(row.class, row.spec);
+    return info ? { class: row.class, spec: row.spec, role: info.role } : null;
+}
+
+function saveProfile(guildId, userId, className, specName) {
+    db.prepare(`
+        INSERT INTO raid_profiles (guild_id, user_id, class, spec) VALUES (?, ?, ?, ?)
+        ON CONFLICT(guild_id, user_id) DO UPDATE SET class = excluded.class, spec = excluded.spec
+    `).run(guildId, userId, className, specName);
 }
 
 async function refreshRoster(client, eventId) {
@@ -275,9 +318,23 @@ function startRaidScheduler(client) {
     const rows = db.prepare("SELECT * FROM raid_settings").all();
     for (const row of rows) scheduleRaidPosting(client, row);
     console.log(`Raid posting scheduled for ${rows.length} server(s).`);
+    loadSpecEmoji(client).catch((error) => console.error("Could not load spec emoji (using role icons instead):", error.message));
 }
 
 // ---------- interactions ----------
+
+function confirmRow(eventId, status) {
+    return new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`raid:confirm:${eventId}:${status}`).setLabel("Confirm").setStyle(ButtonStyle.Success),
+        new ButtonBuilder().setCustomId(`raid:change:${eventId}:${status}`).setLabel("Change class/spec").setStyle(ButtonStyle.Secondary),
+    );
+}
+
+function editRow(eventId, status) {
+    return new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`raid:change:${eventId}:${status}`).setLabel("Edit class/spec").setStyle(ButtonStyle.Secondary),
+    );
+}
 
 function classSelect(eventId, status) {
     return new ActionRowBuilder().addComponents(
@@ -325,11 +382,46 @@ async function handleRaidInteraction(interaction) {
                 await refreshRoster(interaction.client, eventId);
                 return true;
             }
+            const profile = getProfile(event.guild_id, interaction.user.id);
+            if (profile) {
+                await interaction.reply({
+                    content: `Sign up as **${STATUS_LABELS[status]}** for the ${event.raid_name} as **${profile.spec} ${profile.class}**?`,
+                    components: [confirmRow(eventId, status)],
+                    flags: ephemeral,
+                });
+                return true;
+            }
             await interaction.reply({
                 content: `Signing up as **${STATUS_LABELS[status]}** for the ${event.raid_name}. What are you bringing?`,
                 components: [classSelect(eventId, status)],
                 flags: ephemeral,
             });
+            return true;
+        }
+
+        if (kind === "change" && interaction.isButton()) {
+            await interaction.update({
+                content: `Signing up as **${STATUS_LABELS[status]}** for the ${event.raid_name}. What are you bringing?`,
+                components: [classSelect(eventId, status)],
+            });
+            return true;
+        }
+
+        if (kind === "confirm" && interaction.isButton()) {
+            const profile = getProfile(event.guild_id, interaction.user.id);
+            if (!profile || status === "unavailable") {
+                await interaction.update({
+                    content: "Choose your class and spec:",
+                    components: [classSelect(eventId, status === "unavailable" ? "available" : status)],
+                });
+                return true;
+            }
+            saveSignup(eventId, interaction.user.id, status, profile.class, profile.spec, profile.role);
+            await interaction.update({
+                content: `✅ You're **${STATUS_LABELS[status]}** for the ${event.raid_name} as **${profile.spec} ${profile.class}** (${ROLES[profile.role].label.replace(/s$/, "")}).`,
+                components: [editRow(eventId, status)],
+            });
+            await refreshRoster(interaction.client, eventId);
             return true;
         }
 
@@ -347,9 +439,10 @@ async function handleRaidInteraction(interaction) {
             const specInfo = lookupSpec(className, interaction.values[0]);
             if (!specInfo || status === "unavailable") return true;
             saveSignup(eventId, interaction.user.id, status, className, specInfo.spec, specInfo.role);
+            saveProfile(event.guild_id, interaction.user.id, className, specInfo.spec);
             await interaction.update({
                 content: `✅ You're **${STATUS_LABELS[status]}** for the ${event.raid_name} as **${specInfo.spec} ${className}** (${ROLES[specInfo.role].label.replace(/s$/, "")}).`,
-                components: [],
+                components: [editRow(eventId, status)],
             });
             await refreshRoster(interaction.client, eventId);
             return true;
@@ -375,4 +468,5 @@ module.exports = {
     scheduleRaidPosting,
     startRaidScheduler,
     handleRaidInteraction,
+    loadSpecEmoji,
 };

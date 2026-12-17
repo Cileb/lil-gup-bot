@@ -77,4 +77,14 @@ db.exec(`
     )
 `);
 
+db.exec(`
+    CREATE TABLE IF NOT EXISTS raid_profiles(
+        guild_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        class TEXT NOT NULL,
+        spec TEXT NOT NULL,
+        PRIMARY KEY (guild_id, user_id)
+    )
+`);
+
 module.exports = db;
