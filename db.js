@@ -59,10 +59,31 @@ db.exec(`
         message_id TEXT NOT NULL DEFAULT '',
         raid_name TEXT NOT NULL,
         size INTEGER NOT NULL,
-        starts_at INTEGER NOT NULL,
-        UNIQUE(guild_id, starts_at)
+        starts_at INTEGER NOT NULL
     )
 `);
+
+//earlier versions of this table had UNIQUE(guild_id, starts_at); rebuild without it so several raids can share a time
+const raidEventsHasUnique = db.prepare("PRAGMA index_list(raid_events)").all().some((i) => i.unique && i.origin === "u");
+if (raidEventsHasUnique) {
+    db.exec(`
+        BEGIN;
+        CREATE TABLE raid_events_new(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id TEXT NOT NULL,
+            channel_id TEXT NOT NULL,
+            message_id TEXT NOT NULL DEFAULT '',
+            raid_name TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            starts_at INTEGER NOT NULL
+        );
+        INSERT INTO raid_events_new (id, guild_id, channel_id, message_id, raid_name, size, starts_at)
+            SELECT id, guild_id, channel_id, message_id, raid_name, size, starts_at FROM raid_events;
+        DROP TABLE raid_events;
+        ALTER TABLE raid_events_new RENAME TO raid_events;
+        COMMIT;
+    `);
+}
 
 db.exec(`
     CREATE TABLE IF NOT EXISTS raid_signups(

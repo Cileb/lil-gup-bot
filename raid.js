@@ -1,4 +1,3 @@
-const cron = require("node-cron");
 const db = require("./db");
 const { emojiName } = require("./specIcons");
 const {
@@ -11,15 +10,8 @@ const {
 } = require("discord.js");
 
 const TIMEZONE = "America/New_York";
-const RAID_HOUR = 20;   // 8:30 PM Eastern
-const RAID_MINUTE = 30;
-const POST_HOUR = 12;   // weekly post goes up at noon Eastern on the chosen day
-
-// The raid nights. weekday: 0 = Sunday ... 6 = Saturday
-const RAIDS = [
-    { name: "Tuesday 20-Man Raid", weekday: 2, size: 20 },
-    { name: "Thursday 10-Man Raid", weekday: 4, size: 10 },
-];
+const DEFAULT_TIME = "8:30 PM";
+const SIZES = [10, 20, 40];
 
 const ROLES = {
     tank: { label: "Tanks", emoji: "🛡️" },
@@ -27,6 +19,16 @@ const ROLES = {
     melee: { label: "Melee DPS", emoji: "⚔️" },
     ranged: { label: "Ranged DPS", emoji: "🏹" },
 };
+
+// the server's own role icons (:tank:, :healer:, :dps:); melee and ranged both use :dps:
+const ROLE_EMOJI_NAMES = { tank: "tank", healer: "healer", melee: "dps", ranged: "dps" };
+
+function roleIcon(client, guildId, role) {
+    const name = ROLE_EMOJI_NAMES[role];
+    const guild = client && client.guilds && client.guilds.cache.get(guildId);
+    const found = guild && guild.emojis.cache.find((e) => e.name.toLowerCase() === name);
+    return found ? found.toString() : ROLES[role].emoji;
+}
 
 // WoW Forever classes -> specs -> role
 const CLASSES = {
@@ -104,16 +106,66 @@ function nyWallToUtc(y, m, d, h, mi) {
     return utc;
 }
 
-// Unix seconds of the next 8:30 PM Eastern on the given weekday (strictly in the future)
-function nextRaidStart(weekday, now = new Date()) {
-    const t = nyParts(now);
-    for (let i = 0; i <= 7; i++) {
-        const day = new Date(Date.UTC(t.y, t.m - 1, t.d + i));
-        if (day.getUTCDay() !== weekday) continue;
-        const utc = nyWallToUtc(day.getUTCFullYear(), day.getUTCMonth() + 1, day.getUTCDate(), RAID_HOUR, RAID_MINUTE);
-        if (utc > now.getTime()) return Math.floor(utc / 1000);
+const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+function weekdayName(unixSeconds) {
+    return new Intl.DateTimeFormat("en-US", { timeZone: TIMEZONE, weekday: "long" }).format(new Date(unixSeconds * 1000));
+}
+
+// "12/22", "12/22/2026" or "2026-12-22" -> {y, m, d}. A date without a year means the next time it occurs.
+function parseRaidDate(text, now = new Date()) {
+    const str = text.trim();
+    let m, y, mo, d;
+    if ((m = str.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/))) {
+        y = +m[1]; mo = +m[2]; d = +m[3];
+    } else if ((m = str.match(/^(\d{1,2})\/(\d{1,2})(?:\/(\d{2}|\d{4}))?$/))) {
+        mo = +m[1]; d = +m[2];
+        if (m[3]) y = m[3].length === 2 ? 2000 + +m[3] : +m[3];
+    } else {
+        return null;
     }
-    return null;
+
+    const valid = (yy) => {
+        const t = new Date(Date.UTC(yy, mo - 1, d));
+        return t.getUTCFullYear() === yy && t.getUTCMonth() === mo - 1 && t.getUTCDate() === d;
+    };
+
+    if (y === undefined) {
+        const today = nyParts(now);
+        y = today.y;
+        const earlierThisYear = mo < today.m || (mo === today.m && d < today.d);
+        if (earlierThisYear) y++;
+    }
+    return valid(y) ? { y, m: mo, d } : null;
+}
+
+// "8:30 PM", "8:30pm", "8pm" or 24-hour "20:30" -> {h, mi}
+function parseRaidTime(text) {
+    const str = text.trim().toLowerCase().replace(/\s+/g, "");
+    const m = str.match(/^(\d{1,2})(?::(\d{2}))?(am|pm|a|p)?$/);
+    if (!m) return null;
+    let h = +m[1];
+    const mi = m[2] ? +m[2] : 0;
+    if (mi > 59) return null;
+    if (m[3]) {
+        if (h < 1 || h > 12) return null;
+        const pm = m[3].startsWith("p");
+        h = (h % 12) + (pm ? 12 : 0);
+    } else if (!(h >= 13 && h <= 23) && h !== 0) {
+        return null; // 8:30 alone is ambiguous
+    }
+    return { h, mi };
+}
+
+// Returns {startsAt} (unix seconds) or {error}. Times are Eastern.
+function parseRaidStart(dateText, timeText, now = new Date()) {
+    const date = parseRaidDate(dateText, now);
+    if (!date) return { error: "I couldn't read that date. Try `12/22`, `12/22/2026` or `2026-12-22`." };
+    const time = parseRaidTime(timeText || DEFAULT_TIME);
+    if (!time) return { error: "I couldn't read that time. Try `8:30 PM` or `20:30` (Eastern time)." };
+    const utc = nyWallToUtc(date.y, date.m, date.d, time.h, time.mi);
+    if (utc <= now.getTime()) return { error: "That date and time is already in the past." };
+    return { startsAt: Math.floor(utc / 1000) };
 }
 
 // ---------- roster embed ----------
@@ -136,10 +188,10 @@ async function loadSpecEmoji(client) {
     console.log(`Loaded ${specEmoji.size} spec emoji.`);
 }
 
-function slotLine(signup, slot) {
+function slotLine(signup, slot, iconFor) {
     if (!signup.class) return `\`${slot}\` <@${signup.user_id}>`;
-    const emoji = specEmoji.get(emojiName(signup.class, signup.spec)) || (ROLES[signup.role] ? ROLES[signup.role].emoji : "");
-    return `\`${slot}\` ${emoji} <@${signup.user_id}> · ${signup.spec}`;
+    const emoji = specEmoji.get(emojiName(signup.class, signup.spec)) || iconFor(signup.role);
+    return `\`${slot}\` ${emoji} <@${signup.user_id}>`;
 }
 
 function fieldValue(lines) {
@@ -149,7 +201,8 @@ function fieldValue(lines) {
     return text;
 }
 
-function buildRaidEmbed(event, signups) {
+function buildRaidEmbed(event, signups, client) {
+    const iconFor = (role) => roleIcon(client, event.guild_id, role);
     // slot numbers follow the order people first signed up
     const numbered = signups.map((s, i) => ({ ...s, slot: i + 1 }));
     const available = numbered.filter((s) => s.status === "available");
@@ -157,12 +210,12 @@ function buildRaidEmbed(event, signups) {
     const unavailable = numbered.filter((s) => s.status === "unavailable");
 
     const roleCounts = Object.entries(ROLES)
-        .map(([role, info]) => `${info.emoji} **${available.filter((s) => s.role === role).length}** ${info.label}`)
+        .map(([role, info]) => `${iconFor(role)} **${available.filter((s) => s.role === role).length}** ${info.label}`)
         .join("  ·  ");
 
     const embed = new EmbedBuilder()
         .setColor(0xc9a227)
-        .setTitle(`⚔️ ${event.raid_name}`)
+        .setTitle(event.raid_name)
         .setDescription("Use the buttons below to sign up. Your last class and spec are remembered, and you can change them each time.");
 
     const fields = [
@@ -182,16 +235,16 @@ function buildRaidEmbed(event, signups) {
         if (people.length === 0) continue;
         fields.push({
             name: `${className} (${people.length})`,
-            value: fieldValue(people.map((s) => slotLine(s, s.slot))),
+            value: fieldValue(people.map((s) => slotLine(s, s.slot, iconFor))),
             inline: true,
         });
     }
 
     if (maybe.length > 0) {
-        fields.push({ name: `❔ Maybe (${maybe.length})`, value: fieldValue(maybe.map((s) => slotLine(s, s.slot))), inline: false });
+        fields.push({ name: `❔ Maybe (${maybe.length})`, value: fieldValue(maybe.map((s) => slotLine(s, s.slot, iconFor))), inline: false });
     }
     if (unavailable.length > 0) {
-        fields.push({ name: `❌ Unavailable (${unavailable.length})`, value: fieldValue(unavailable.map((s) => slotLine(s, s.slot))), inline: false });
+        fields.push({ name: `❌ Unavailable (${unavailable.length})`, value: fieldValue(unavailable.map((s) => slotLine(s, s.slot, iconFor))), inline: false });
     }
 
     embed.addFields(fields);
@@ -249,7 +302,7 @@ async function refreshRoster(client, eventId) {
     try {
         const channel = await client.channels.fetch(event.channel_id);
         await channel.messages.edit(event.message_id, {
-            embeds: [buildRaidEmbed(event, getSignups(eventId))],
+            embeds: [buildRaidEmbed(event, getSignups(eventId), client)],
         });
     } catch (error) {
         console.error(`Failed to refresh raid roster (event ${eventId}):`, error);
@@ -258,77 +311,35 @@ async function refreshRoster(client, eventId) {
 
 // ---------- posting ----------
 
-// Posts this week's raid messages. Returns how many were posted (skips ones that already exist).
-async function postWeeklyRaids(client, settings, now = new Date(), { replace = false } = {}) {
-    const channel = await client.channels.fetch(settings.channel_id);
-    let posted = 0;
+// Posts one raid sign-up message. Returns { eventId, message }.
+async function postRaid(client, { guildId, channelId, roleId, startsAt, size }) {
+    const channel = await client.channels.fetch(channelId);
+    const raidName = `${weekdayName(startsAt)} ${size}-Man Raid`;
 
-    for (const raid of RAIDS) {
-        const startsAt = nextRaidStart(raid.weekday, now);
-        const existing = db
-            .prepare("SELECT id FROM raid_events WHERE guild_id = ? AND starts_at = ?")
-            .get(settings.guild_id, startsAt);
-        if (existing && !replace) continue;
+    const result = db
+        .prepare("INSERT INTO raid_events (guild_id, channel_id, message_id, raid_name, size, starts_at) VALUES (?, ?, '', ?, ?, ?)")
+        .run(guildId, channelId, raidName, size, startsAt);
+    const eventId = Number(result.lastInsertRowid);
 
-        if (existing) {
-            // testing: remove the old post and its sign-ups, then post fresh
-            const old = getEvent(existing.id);
-            if (old && old.message_id) {
-                await channel.messages.delete(old.message_id).catch(() => {});
-            }
-            db.prepare("DELETE FROM raid_signups WHERE event_id = ?").run(existing.id);
-            db.prepare("DELETE FROM raid_events WHERE id = ?").run(existing.id);
-        }
-
-        const result = db
-            .prepare("INSERT INTO raid_events (guild_id, channel_id, message_id, raid_name, size, starts_at) VALUES (?, ?, '', ?, ?, ?)")
-            .run(settings.guild_id, settings.channel_id, raid.name, raid.size, startsAt);
-        const eventId = Number(result.lastInsertRowid);
-
-        try {
-            const event = getEvent(eventId);
-            const message = await channel.send({
-                content: settings.role_id ? `<@&${settings.role_id}> Raid sign-ups are open!` : undefined,
-                embeds: [buildRaidEmbed(event, [])],
-                components: [buildButtons(eventId)],
-            });
-            db.prepare("UPDATE raid_events SET message_id = ? WHERE id = ?").run(message.id, eventId);
-            posted++;
-        } catch (error) {
-            db.prepare("DELETE FROM raid_events WHERE id = ?").run(eventId);
-            throw error;
-        }
+    try {
+        const event = getEvent(eventId);
+        const message = await channel.send({
+            content: roleId ? `<@&${roleId}> Raid sign-ups are open!` : undefined,
+            embeds: [buildRaidEmbed(event, [], client)],
+            components: [buildButtons(eventId)],
+        });
+        db.prepare("UPDATE raid_events SET message_id = ? WHERE id = ?").run(message.id, eventId);
+        return { eventId, message };
+    } catch (error) {
+        db.prepare("DELETE FROM raid_events WHERE id = ?").run(eventId);
+        throw error;
     }
-    return posted;
 }
 
-// ---------- weekly scheduling ----------
-
-const raidJobs = new Map(); // guild_id -> cron job
-
-function scheduleRaidPosting(client, settings) {
-    const old = raidJobs.get(settings.guild_id);
-    if (old) old.stop();
-
-    const job = cron.schedule(
-        `0 ${POST_HOUR} * * ${settings.post_day}`,
-        async () => {
-            try {
-                await postWeeklyRaids(client, settings);
-            } catch (error) {
-                console.error(`Weekly raid post failed (guild ${settings.guild_id}):`, error);
-            }
-        },
-        { timezone: TIMEZONE },
-    );
-    raidJobs.set(settings.guild_id, job);
-}
-
-function startRaidScheduler(client) {
-    const rows = db.prepare("SELECT * FROM raid_settings").all();
-    for (const row of rows) scheduleRaidPosting(client, row);
-    console.log(`Raid posting scheduled for ${rows.length} server(s).`);
-    loadSpecEmoji(client).catch((error) => console.error("Could not load spec emoji (using role icons instead):", error.message));
+// Called once when the bot is ready.
+function initRaid(client) {
+    loadSpecEmoji(client).catch((error) =>
+        console.error("Could not load spec emoji (using role icons instead):", error.message));
 }
 
 // ---------- interactions ----------
@@ -469,14 +480,14 @@ async function handleRaidInteraction(interaction) {
 }
 
 module.exports = {
-    RAIDS,
     CLASSES,
     ROLES,
-    nextRaidStart,
+    SIZES,
+    DEFAULT_TIME,
+    parseRaidStart,
     buildRaidEmbed,
-    postWeeklyRaids,
-    scheduleRaidPosting,
-    startRaidScheduler,
+    postRaid,
+    initRaid,
     handleRaidInteraction,
     loadSpecEmoji,
 };

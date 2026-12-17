@@ -33,7 +33,7 @@ const {
 
 const { buildScheduleEmbed, buildScheduleComponents, weeksRemaining } = require("./commands/schedule-list");
 const { startCountdownTicker } = require("./countdown");
-const { handleRaidInteraction, startRaidScheduler } = require("./raid");
+const { handleRaidInteraction, initRaid } = require("./raid");
 const TOKEN = process.env.DISCORD_TOKEN;
 
 
@@ -186,7 +186,7 @@ for (const file of commandFiles) {
 client.once(Events.ClientReady, (readyClient) => {
     console.log(`Logged in as ${readyClient.user.tag} (ID: ${readyClient.user.id})`)
     startCountdownTicker(readyClient);
-    startRaidScheduler(readyClient);
+    initRaid(readyClient);
 
     //re-register saved recurring announcements (jobs only live in memory, so a restart would otherwise stop them)
     const savedAnnouncements = db.prepare("SELECT * FROM scheduled_announcements").all();
