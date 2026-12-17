@@ -259,7 +259,7 @@ async function refreshRoster(client, eventId) {
 // ---------- posting ----------
 
 // Posts this week's raid messages. Returns how many were posted (skips ones that already exist).
-async function postWeeklyRaids(client, settings, now = new Date()) {
+async function postWeeklyRaids(client, settings, now = new Date(), { replace = false } = {}) {
     const channel = await client.channels.fetch(settings.channel_id);
     let posted = 0;
 
@@ -268,7 +268,17 @@ async function postWeeklyRaids(client, settings, now = new Date()) {
         const existing = db
             .prepare("SELECT id FROM raid_events WHERE guild_id = ? AND starts_at = ?")
             .get(settings.guild_id, startsAt);
-        if (existing) continue;
+        if (existing && !replace) continue;
+
+        if (existing) {
+            // testing: remove the old post and its sign-ups, then post fresh
+            const old = getEvent(existing.id);
+            if (old && old.message_id) {
+                await channel.messages.delete(old.message_id).catch(() => {});
+            }
+            db.prepare("DELETE FROM raid_signups WHERE event_id = ?").run(existing.id);
+            db.prepare("DELETE FROM raid_events WHERE id = ?").run(existing.id);
+        }
 
         const result = db
             .prepare("INSERT INTO raid_events (guild_id, channel_id, message_id, raid_name, size, starts_at) VALUES (?, ?, '', ?, ?, ?)")
