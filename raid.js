@@ -256,6 +256,7 @@ function buildButtons(eventId) {
         new ButtonBuilder().setCustomId(`raid:btn:${eventId}:available`).setLabel("Available").setStyle(ButtonStyle.Success),
         new ButtonBuilder().setCustomId(`raid:btn:${eventId}:maybe`).setLabel("Maybe").setStyle(ButtonStyle.Primary),
         new ButtonBuilder().setCustomId(`raid:btn:${eventId}:unavailable`).setLabel("Unavailable").setStyle(ButtonStyle.Danger),
+        new ButtonBuilder().setCustomId(`raid:btn:${eventId}:edit`).setLabel("Edit class/spec").setStyle(ButtonStyle.Secondary),
     );
 }
 
@@ -344,19 +345,6 @@ function initRaid(client) {
 
 // ---------- interactions ----------
 
-function confirmRow(eventId, status) {
-    return new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId(`raid:confirm:${eventId}:${status}`).setLabel("Confirm").setStyle(ButtonStyle.Success),
-        new ButtonBuilder().setCustomId(`raid:change:${eventId}:${status}`).setLabel("Change class/spec").setStyle(ButtonStyle.Secondary),
-    );
-}
-
-function editRow(eventId, status) {
-    return new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId(`raid:change:${eventId}:${status}`).setLabel("Edit class/spec").setStyle(ButtonStyle.Secondary),
-    );
-}
-
 function classSelect(eventId, status) {
     return new ActionRowBuilder().addComponents(
         new StringSelectMenuBuilder()
@@ -386,63 +374,46 @@ async function handleRaidInteraction(interaction) {
         const event = getEvent(eventId);
         const ephemeral = MessageFlags.Ephemeral;
 
-        if (!event || !STATUS_LABELS[status]) {
+        if (!event || !(STATUS_LABELS[status] || status === "edit")) {
             const payload = { content: "This raid post is no longer active.", components: [] };
             if (interaction.isButton()) await interaction.reply({ ...payload, flags: ephemeral });
             else await interaction.update(payload);
             return true;
         }
 
+        // updates the public roster message in place, with no reply to the person who clicked
+        const updateRoster = (client) =>
+            interaction.update({ embeds: [buildRaidEmbed(event, getSignups(eventId), client)] });
+
         if (kind === "btn" && interaction.isButton()) {
             if (status === "unavailable") {
                 saveSignup(eventId, interaction.user.id, "unavailable", null, null, null);
-                await interaction.reply({
-                    content: `Got it, you're marked **Unavailable** for the ${event.raid_name}.`,
-                    flags: ephemeral,
-                });
-                await refreshRoster(interaction.client, eventId);
+                await updateRoster(interaction.client);
                 return true;
             }
+
+            if (status === "edit") {
+                await interaction.reply({
+                    content: "Choose your class:",
+                    components: [classSelect(eventId, "edit")],
+                    flags: ephemeral,
+                });
+                return true;
+            }
+
+            // Available / Maybe
             const profile = getProfile(event.guild_id, interaction.user.id);
             if (profile) {
-                await interaction.reply({
-                    content: `Sign up as **${STATUS_LABELS[status]}** for the ${event.raid_name} as **${profile.spec} ${profile.class}**?`,
-                    components: [confirmRow(eventId, status)],
-                    flags: ephemeral,
-                });
+                saveSignup(eventId, interaction.user.id, status, profile.class, profile.spec, profile.role);
+                await updateRoster(interaction.client);
                 return true;
             }
+            // first time: we need their class and spec
             await interaction.reply({
                 content: `Signing up as **${STATUS_LABELS[status]}** for the ${event.raid_name}. What are you bringing?`,
                 components: [classSelect(eventId, status)],
                 flags: ephemeral,
             });
-            return true;
-        }
-
-        if (kind === "change" && interaction.isButton()) {
-            await interaction.update({
-                content: `Signing up as **${STATUS_LABELS[status]}** for the ${event.raid_name}. What are you bringing?`,
-                components: [classSelect(eventId, status)],
-            });
-            return true;
-        }
-
-        if (kind === "confirm" && interaction.isButton()) {
-            const profile = getProfile(event.guild_id, interaction.user.id);
-            if (!profile || status === "unavailable") {
-                await interaction.update({
-                    content: "Choose your class and spec:",
-                    components: [classSelect(eventId, status === "unavailable" ? "available" : status)],
-                });
-                return true;
-            }
-            saveSignup(eventId, interaction.user.id, status, profile.class, profile.spec, profile.role);
-            await interaction.update({
-                content: `✅ You're **${STATUS_LABELS[status]}** for the ${event.raid_name} as **${profile.spec} ${profile.class}** (${ROLES[profile.role].label.replace(/s$/, "")}).`,
-                components: [editRow(eventId, status)],
-            });
-            await refreshRoster(interaction.client, eventId);
             return true;
         }
 
@@ -459,11 +430,31 @@ async function handleRaidInteraction(interaction) {
         if (kind === "spec" && interaction.isStringSelectMenu()) {
             const specInfo = lookupSpec(className, interaction.values[0]);
             if (!specInfo || status === "unavailable") return true;
-            saveSignup(eventId, interaction.user.id, status, className, specInfo.spec, specInfo.role);
             saveProfile(event.guild_id, interaction.user.id, className, specInfo.spec);
+
+            const label = `**${specInfo.spec} ${className}**`;
+            if (status === "edit") {
+                // keep their current answer, just change class/spec
+                const existing = db
+                    .prepare("SELECT status FROM raid_signups WHERE event_id = ? AND user_id = ?")
+                    .get(eventId, interaction.user.id);
+                if (existing && (existing.status === "available" || existing.status === "maybe")) {
+                    saveSignup(eventId, interaction.user.id, existing.status, className, specInfo.spec, specInfo.role);
+                    await interaction.update({ content: `✅ Updated to ${label}.`, components: [] });
+                    await refreshRoster(interaction.client, eventId);
+                } else {
+                    await interaction.update({
+                        content: `✅ Saved ${label}. Click Available or Maybe to sign up.`,
+                        components: [],
+                    });
+                }
+                return true;
+            }
+
+            saveSignup(eventId, interaction.user.id, status, className, specInfo.spec, specInfo.role);
             await interaction.update({
-                content: `✅ You're **${STATUS_LABELS[status]}** for the ${event.raid_name} as **${specInfo.spec} ${className}** (${ROLES[specInfo.role].label.replace(/s$/, "")}).`,
-                components: [editRow(eventId, status)],
+                content: `✅ You're **${STATUS_LABELS[status]}** for the ${event.raid_name} as ${label}.`,
+                components: [],
             });
             await refreshRoster(interaction.client, eventId);
             return true;
