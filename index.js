@@ -204,8 +204,8 @@ client.once(Events.ClientReady, (readyClient) => {
 //async - needs to await response from discord
 client.on(Events.InteractionCreate, async (interaction) => {
 
-    //raid sign-up buttons and dropdowns are handled in raid.js
-    if (interaction.isButton() || interaction.isStringSelectMenu()){
+    //raid sign-up buttons, dropdowns and the /raid-post modal are handled in raid.js
+    if (interaction.isButton() || interaction.isStringSelectMenu() || interaction.isModalSubmit()){
         if (await handleRaidInteraction(interaction)) return;
     }
 

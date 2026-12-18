@@ -6,12 +6,18 @@ const {
     ButtonStyle,
     EmbedBuilder,
     StringSelectMenuBuilder,
+    StringSelectMenuOptionBuilder,
+    ModalBuilder,
+    LabelBuilder,
+    TextInputBuilder,
+    TextInputStyle,
     MessageFlags,
 } = require("discord.js");
 
 const TIMEZONE = "America/New_York";
 const DEFAULT_TIME = "8:30 PM";
 const SIZES = [10, 20, 40];
+const DEFAULT_DESCRIPTION = "Use the buttons below to sign up. Your last class and spec are remembered, and you can change them each time.";
 
 const ROLES = {
     tank: { label: "Tanks", emoji: "🛡️" },
@@ -216,7 +222,7 @@ function buildRaidEmbed(event, signups, client) {
     const embed = new EmbedBuilder()
         .setColor(0xc9a227)
         .setTitle(event.raid_name)
-        .setDescription("Use the buttons below to sign up. Your last class and spec are remembered, and you can change them each time.");
+        .setDescription(event.description || DEFAULT_DESCRIPTION);
 
     const fields = [
         { name: "📅 Date", value: `<t:${event.starts_at}:D>`, inline: true },
@@ -313,13 +319,13 @@ async function refreshRoster(client, eventId) {
 // ---------- posting ----------
 
 // Posts one raid sign-up message. Returns { eventId, message }.
-async function postRaid(client, { guildId, channelId, roleId, startsAt, size }) {
+async function postRaid(client, { guildId, channelId, roleId, startsAt, size, description = null }) {
     const channel = await client.channels.fetch(channelId);
     const raidName = `${weekdayName(startsAt)} ${size}-Man Raid`;
 
     const result = db
-        .prepare("INSERT INTO raid_events (guild_id, channel_id, message_id, raid_name, size, starts_at) VALUES (?, ?, '', ?, ?, ?)")
-        .run(guildId, channelId, raidName, size, startsAt);
+        .prepare("INSERT INTO raid_events (guild_id, channel_id, message_id, raid_name, size, starts_at, description) VALUES (?, ?, '', ?, ?, ?, ?)")
+        .run(guildId, channelId, raidName, size, startsAt, description);
     const eventId = Number(result.lastInsertRowid);
 
     try {
@@ -335,6 +341,57 @@ async function postRaid(client, { guildId, channelId, roleId, startsAt, size }) 
         db.prepare("DELETE FROM raid_events WHERE id = ?").run(eventId);
         throw error;
     }
+}
+
+// ---------- export ----------
+
+// Plain-data snapshot of raids and their sign-ups, for use outside Discord (e.g. a website).
+// names: Map of userId -> { displayName, username } (optional)
+function buildExport(guildId, { upcomingOnly = true, names = new Map(), now = new Date() } = {}) {
+    const cutoff = Math.floor(now.getTime() / 1000) - 12 * 3600; // keep a raid listed for a while after it starts
+    const events = upcomingOnly
+        ? db.prepare("SELECT * FROM raid_events WHERE guild_id = ? AND starts_at >= ? ORDER BY starts_at, id").all(guildId, cutoff)
+        : db.prepare("SELECT * FROM raid_events WHERE guild_id = ? ORDER BY starts_at, id").all(guildId);
+
+    const raids = events.map((event) => {
+        const signups = getSignups(event.id).map((s, i) => {
+            const who = names.get(s.user_id) || {};
+            return {
+                slot: i + 1,
+                userId: s.user_id,
+                displayName: who.displayName ?? null,
+                username: who.username ?? null,
+                status: s.status,
+                class: s.class,
+                spec: s.spec,
+                role: s.role,
+            };
+        });
+        const available = signups.filter((s) => s.status === "available");
+        const count = (role) => available.filter((s) => s.role === role).length;
+        return {
+            id: event.id,
+            name: event.raid_name,
+            size: event.size,
+            description: event.description ?? null,
+            startsAt: new Date(event.starts_at * 1000).toISOString(),
+            startsAtUnix: event.starts_at,
+            channelId: event.channel_id,
+            messageId: event.message_id || null,
+            counts: {
+                available: available.length,
+                maybe: signups.filter((s) => s.status === "maybe").length,
+                unavailable: signups.filter((s) => s.status === "unavailable").length,
+                tank: count("tank"),
+                healer: count("healer"),
+                melee: count("melee"),
+                ranged: count("ranged"),
+            },
+            signups,
+        };
+    });
+
+    return { exportedAt: now.toISOString(), guildId, raids };
 }
 
 // Called once when the bot is ready.
@@ -363,10 +420,95 @@ function specSelect(eventId, status, className) {
     );
 }
 
+// ---------- /raid-post modal ----------
+
+function buildRaidModal() {
+    const sizeSelect = new StringSelectMenuBuilder()
+        .setCustomId("raidSize")
+        .setMinValues(1)
+        .setMaxValues(1)
+        .setRequired(true)
+        .addOptions(
+            ...SIZES.map((n) => new StringSelectMenuOptionBuilder().setLabel(`${n} man`).setValue(String(n)).setDefault(n === 20)),
+        );
+
+    const dateInput = new TextInputBuilder()
+        .setCustomId("raidDate")
+        .setStyle(TextInputStyle.Short)
+        .setPlaceholder("Ex: 12/22 or 12/22/2026")
+        .setRequired(true);
+
+    const timeInput = new TextInputBuilder()
+        .setCustomId("raidTime")
+        .setStyle(TextInputStyle.Short)
+        .setValue(DEFAULT_TIME)
+        .setRequired(true);
+
+    const descriptionInput = new TextInputBuilder()
+        .setCustomId("raidDescription")
+        .setStyle(TextInputStyle.Paragraph)
+        .setValue(DEFAULT_DESCRIPTION)
+        .setMaxLength(1000)
+        .setRequired(false);
+
+    return new ModalBuilder()
+        .setCustomId("raid:modal")
+        .setTitle("New Raid Sign-up")
+        .addLabelComponents(
+            new LabelBuilder().setLabel("Raid size").setStringSelectMenuComponent(sizeSelect),
+            new LabelBuilder().setLabel("Date").setTextInputComponent(dateInput),
+            new LabelBuilder().setLabel("Time").setDescription("Eastern time, e.g. 8:30 PM or 20:30").setTextInputComponent(timeInput),
+            new LabelBuilder().setLabel("Description").setTextInputComponent(descriptionInput),
+        );
+}
+
+async function handleRaidModalSubmit(interaction) {
+    const ephemeral = MessageFlags.Ephemeral;
+    const size = Number(interaction.fields.getStringSelectValues("raidSize")[0]);
+    const dateText = interaction.fields.getTextInputValue("raidDate");
+    const timeText = interaction.fields.getTextInputValue("raidTime");
+    const description = interaction.fields.getTextInputValue("raidDescription").trim() || DEFAULT_DESCRIPTION;
+
+    const parsed = SIZES.includes(size) ? parseRaidStart(dateText, timeText) : { error: "Pick a raid size." };
+    if (parsed.error) {
+        // echo the description back so it doesn't have to be retyped
+        await interaction.reply({
+            content: `${parsed.error}\nRun \`/raid-post\` again. Your description, in case you want to copy it:\n>>> ${description.slice(0, 1500)}`,
+            flags: ephemeral,
+        });
+        return;
+    }
+
+    // post in the channel chosen with /raid-setup, or right here if none was set
+    const settings = db.prepare("SELECT * FROM raid_settings WHERE guild_id = ?").get(interaction.guild.id);
+    await interaction.deferReply({ flags: ephemeral });
+    await postRaid(interaction.client, {
+        guildId: interaction.guild.id,
+        channelId: settings ? settings.channel_id : interaction.channelId,
+        roleId: settings ? settings.role_id : null,
+        startsAt: parsed.startsAt,
+        size,
+        description,
+    });
+    await interaction.editReply("Raid sign-up posted.");
+}
+
 // Returns true if the interaction belonged to the raid feature.
 async function handleRaidInteraction(interaction) {
     const id = interaction.customId;
     if (!id || !id.startsWith("raid:")) return false;
+
+    if (interaction.isModalSubmit()) {
+        try {
+            await handleRaidModalSubmit(interaction);
+        } catch (error) {
+            console.error("Raid modal error:", error);
+            const payload = { content: "Couldn't post the raid sign-up. Check the bot's permissions in that channel.", flags: MessageFlags.Ephemeral };
+            if (interaction.replied || interaction.deferred) await interaction.editReply(payload.content).catch(() => {});
+            else await interaction.reply(payload).catch(() => {});
+        }
+        return true;
+    }
 
     try {
         const [, kind, eventIdRaw, status, className] = id.split(":");
@@ -475,9 +617,12 @@ module.exports = {
     ROLES,
     SIZES,
     DEFAULT_TIME,
+    DEFAULT_DESCRIPTION,
     parseRaidStart,
     buildRaidEmbed,
     postRaid,
+    buildRaidModal,
+    buildExport,
     initRaid,
     handleRaidInteraction,
     loadSpecEmoji,

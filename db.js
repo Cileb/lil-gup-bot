@@ -85,6 +85,12 @@ if (raidEventsHasUnique) {
     `);
 }
 
+//raid posts have an editable description (added after the first release)
+const raidEventColumns = db.prepare("PRAGMA table_info(raid_events)").all().map((c) => c.name);
+if (!raidEventColumns.includes("description")) {
+    db.exec("ALTER TABLE raid_events ADD COLUMN description TEXT");
+}
+
 db.exec(`
     CREATE TABLE IF NOT EXISTS raid_signups(
         event_id INTEGER NOT NULL,
